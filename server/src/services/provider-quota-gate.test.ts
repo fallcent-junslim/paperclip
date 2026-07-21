@@ -95,7 +95,7 @@ const NOW = new Date("2026-07-19T12:00:00Z");
 
 describe("provider-quota-gate scope key", () => {
   it("keys on provider (adapter type) + agent, not host/company", () => {
-    expect(providerQuotaScopeKey({ adapterType: "claude_local", agentId: "a1" })).toBe("claude_local a1");
+    expect(providerQuotaScopeKey({ adapterType: "claude_local", agentId: "a1" })).toBe("claude_local:a1");
     // Different agent on the same provider is a different scope.
     expect(providerQuotaScopeKey({ adapterType: "claude_local", agentId: "a2" }))
       .not.toBe(providerQuotaScopeKey({ adapterType: "claude_local", agentId: "a1" }));
@@ -126,7 +126,7 @@ describe("provider-quota-gate ledger reduction (completion criteria)", () => {
     // Per-issue gate: scope includes issueId, so no cross-issue sharing.
     const calls = providerCallsUnderGate(
       ledger,
-      (r) => `${r.adapterType} ${r.agentId} ${r.issueId}`,
+      (r) => `${r.adapterType}:${r.agentId}:${r.issueId}`,
       NOW,
     );
 
