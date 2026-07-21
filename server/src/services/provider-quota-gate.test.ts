@@ -8,7 +8,7 @@ import {
   recordProviderQuotaSignal,
   resolveProviderQuotaGate,
   type ProviderQuotaGateState,
-} from "./provider-quota-gate.ts";
+} from "./provider-quota-gate.js";
 
 /**
  * One dispatch attempt from the de-identified incident ledger: which agent
