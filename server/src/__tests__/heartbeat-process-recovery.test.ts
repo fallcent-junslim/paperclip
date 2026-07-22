@@ -39,6 +39,7 @@ import {
   issues,
   projects,
   projectWorkspaces,
+  terminalFailureLedger,
   workspaceOperations,
 } from "@paperclipai/db";
 import {
@@ -103,6 +104,8 @@ import {
   heartbeatService,
   redactDetectedSuccessfulRunProgressSummaryForBoard,
 } from "../services/heartbeat.ts";
+import { issueService } from "../services/issues.ts";
+import type { CreateTerminalFailureReportIssue } from "../services/terminal-failure-ledger.ts";
 import {
   readHotRestartIntent,
   resolveHotRestartReportPath,
@@ -1311,6 +1314,219 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     );
     // Terminal run cleanup releases the checkout lock so future checkout 409s only mean a live owner exists.
     expect(checkoutReleasedIssue?.checkoutRunId).toBeNull();
+  });
+
+  it("generic (issue-less) process_lost: records exactly one fail-closed ledger row + one top-level report", async () => {
+    const { companyId, agentId, runId } = await seedRunFixture({
+      agentStatus: "idle",
+      adapterType: "codex_local",
+      processPid: null,
+      processGroupId: null,
+      includeIssue: false,
+    });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reapOrphanedRuns();
+    expect(result.reaped).toBe(1);
+    expect(result.runIds).toEqual([runId]);
+
+    const failed = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId))
+      .then((rows) => rows[0]);
+    expect(failed?.status).toBe("failed");
+    expect(failed?.errorCode).toBe("process_lost");
+
+    // The durable fail-closed ledger is reachable even though the run carried no
+    // issue context (the reviewer's "generic timer run" case).
+    const ledger = await db
+      .select()
+      .from(terminalFailureLedger)
+      .where(eq(terminalFailureLedger.agentId, agentId));
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0].issueId).toBeNull();
+    expect(ledger[0].reportIssueId).toBeTruthy();
+    expect(ledger[0].rootRunId).toBe(runId); // canonical root of a single-run lineage
+    expect(ledger[0].normalizedFailureCause).toBe("process_lost");
+
+    const reports = await db
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.originKind, "control_plane_terminal_failure"),
+        ),
+      );
+    expect(reports).toHaveLength(1);
+    // Durable, unassigned, non-waking record — no CS assignment/mention/automation.
+    expect(reports[0].assigneeAgentId).toBeNull();
+    expect(reports[0].status).toBe("backlog");
+    expect(reports[0].id).toBe(ledger[0].reportIssueId);
+  });
+
+  it("live recovery: a first report-create failure under real reapOrphanedRuns is reconciled by the durable ledger sweep", async () => {
+    const { companyId, agentId, runId } = await seedRunFixture({
+      agentStatus: "idle",
+      adapterType: "codex_local",
+      processPid: null,
+      processGroupId: null,
+      includeIssue: false,
+    });
+
+    // Real report factory (matches production origin kind + idempotency key), but
+    // the FIRST invocation throws — modelling the report create failing after the
+    // ledger row has already durably committed. `reapOrphanedRuns` swallows that
+    // error, so nothing self-heals it: only a live sweep can recover the row.
+    const svc = issueService(db);
+    let createCalls = 0;
+    const flakyCreateReportIssue: CreateTerminalFailureReportIssue = async (input) => {
+      createCalls += 1;
+      if (createCalls === 1) throw new Error("injected report-create failure");
+      const report = await svc.create(input.companyId, {
+        title: `[Fail-closed] Terminal control-plane failure (${input.failureCause})`,
+        description: `Dedupe key: ${input.dedupeKey}`,
+        status: "backlog",
+        priority: "high",
+        originKind: "control_plane_terminal_failure",
+        originId: input.dedupeKey,
+        idempotencyKey: `terminal-failure-report:${input.companyId}:${input.dedupeKey}`,
+        allowDuplicate: false,
+      });
+      return { issueId: report.id };
+    };
+
+    const heartbeat = heartbeatService(db, {
+      createTerminalFailureReportIssue: flakyCreateReportIssue,
+    });
+
+    // Reap the orphaned run through the REAL control-plane path. The terminal
+    // failure is recorded (ledger row commits) but the report create throws.
+    const result = await heartbeat.reapOrphanedRuns();
+    expect(result.reaped).toBe(1);
+    expect(result.runIds).toEqual([runId]);
+    expect(createCalls).toBe(1);
+
+    // Crash state produced by the REAL path: ledger row present, but stranded with
+    // a null pointer and no report. Nothing re-delivers this run (it has left
+    // `running`) — without the sweep it would be permanent.
+    const stranded = await db
+      .select()
+      .from(terminalFailureLedger)
+      .where(eq(terminalFailureLedger.agentId, agentId));
+    expect(stranded).toHaveLength(1);
+    expect(stranded[0].reportIssueId).toBeNull();
+    expect(
+      await db
+        .select()
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "control_plane_terminal_failure")))
+        .then((rows) => rows.length),
+    ).toBe(0);
+
+    // Live recovery: the durable sweep re-delivers the stranded row exactly once.
+    const recovered = await heartbeat.reconcileTerminalFailureLedger();
+    expect(recovered).toMatchObject({ scanned: 1, reconciled: 1, failed: 0 });
+    expect(createCalls).toBe(2);
+
+    const afterRecovery = await db
+      .select()
+      .from(terminalFailureLedger)
+      .where(eq(terminalFailureLedger.agentId, agentId));
+    expect(afterRecovery).toHaveLength(1); // ledger 1, no duplicate row
+    expect(afterRecovery[0].reportIssueId).toBeTruthy(); // non-null pointer
+
+    const reports = await db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "control_plane_terminal_failure")));
+    expect(reports).toHaveLength(1); // top-level report 1
+    expect(reports[0].id).toBe(afterRecovery[0].reportIssueId);
+    expect(reports[0].assigneeAgentId).toBeNull();
+    expect(reports[0].status).toBe("backlog");
+
+    // Re-running the sweep is a no-op: the reconciled row is excluded by the
+    // null-pointer filter, so no additional report is created (duplicate 0).
+    const secondSweep = await heartbeat.reconcileTerminalFailureLedger();
+    expect(secondSweep).toMatchObject({ scanned: 0, reconciled: 0, failed: 0 });
+    expect(createCalls).toBe(2);
+    expect(
+      await db
+        .select()
+        .from(issues)
+        .where(and(eq(issues.companyId, companyId), eq(issues.originKind, "control_plane_terminal_failure")))
+        .then((rows) => rows.length),
+    ).toBe(1);
+  });
+
+  it("retry lineage under reap collapses to one ledger + one report (shared canonical root)", async () => {
+    const { companyId, agentId, runId: rootRunId } = await seedRunFixture({
+      agentStatus: "idle",
+      adapterType: "codex_local",
+      processPid: null,
+      processGroupId: null,
+      includeIssue: false,
+    });
+
+    // A retry of the SAME failure, also lost, that carries the canonical root via
+    // its retryOfRunId lineage. Reaping both must NOT create a second record.
+    const retryRunId = randomUUID();
+    const retryWakeupId = randomUUID();
+    const now = new Date("2026-03-19T00:00:00.000Z");
+    await db.insert(agentWakeupRequests).values({
+      id: retryWakeupId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "process_lost_retry",
+      payload: {},
+      status: "claimed",
+      runId: retryRunId,
+      claimedAt: now,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: retryRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "running",
+      wakeupRequestId: retryWakeupId,
+      contextSnapshot: {},
+      processPid: null,
+      processGroupId: null,
+      processLossRetryCount: 1,
+      retryOfRunId: rootRunId,
+      startedAt: now,
+      updatedAt: now,
+    });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.reapOrphanedRuns();
+    expect(result.reaped).toBe(2);
+
+    const dedupeKey = `${agentId}|${rootRunId}|process_lost`;
+    const ledger = await db
+      .select()
+      .from(terminalFailureLedger)
+      .where(eq(terminalFailureLedger.companyId, companyId));
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0].dedupeKey).toBe(dedupeKey);
+    expect(ledger[0].rootRunId).toBe(rootRunId);
+    expect(ledger[0].redeliveryCount).toBe(1); // the second reap re-delivered the same root/cause
+
+    const reports = await db
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, companyId),
+          eq(issues.originKind, "control_plane_terminal_failure"),
+        ),
+      );
+    expect(reports).toHaveLength(1);
   });
 
   it("restores one lost monitor dispatch before escalating a second process loss", async () => {

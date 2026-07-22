@@ -212,6 +212,7 @@ import { productivityReviewService } from "./productivity-review.js";
 import { resolveRequiredSuccessfulRunHandoffOnValidPath } from "./successful-run-handoff-state.js";
 import { taskWatchdogService } from "./task-watchdogs.js";
 import { withAgentStartLock } from "./agent-start-lock.js";
+import { agentTimerOnlyLockKey } from "./agents.js";
 import {
   evaluateAgentInvokability,
   evaluateAgentInvokabilityFromDb,
@@ -281,6 +282,11 @@ import {
 } from "./effective-run-config-fingerprints.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { serverVersion } from "../version.js";
+import {
+  reconcileOutstandingTerminalFailureReports,
+  recordTerminalFailure,
+  type CreateTerminalFailureReportIssue,
+} from "./terminal-failure-ledger.js";
 
 const MAX_LIVE_LOG_CHUNK_BYTES = 8 * 1024;
 const MAX_PERSISTED_LOG_CHUNK_CHARS = 64 * 1024;
@@ -326,6 +332,32 @@ export {
   ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
   ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
 } from "./recovery/service.js";
+/**
+ * Parse a raw `runtimeConfig` object into the heartbeat policy shape.
+ * Exported as `parseHeartbeatPolicyForTest` so unit tests can verify policy
+ * flag derivation without spinning up the full heartbeat service.
+ * The internal `parseHeartbeatPolicy` wraps this with the agent row.
+ */
+export function parseHeartbeatPolicyForTest(runtimeConfig: unknown) {
+  const rc = parseObject(runtimeConfig);
+  const heartbeat = parseObject(rc?.heartbeat);
+  const timerOnly = asBoolean(heartbeat?.timerOnly, false);
+  return {
+    enabled: asBoolean(heartbeat?.enabled, false),
+    intervalSec: Math.max(0, asNumber(heartbeat?.intervalSec, 0)),
+    timerOnly,
+    wakeOnDemand: timerOnly
+      ? false
+      : asBoolean(
+          heartbeat?.wakeOnDemand ??
+            heartbeat?.wakeOnAssignment ??
+            heartbeat?.wakeOnOnDemand ??
+            heartbeat?.wakeOnAutomation,
+          true,
+        ),
+  };
+}
+
 export const ACTIVE_RUN_OUTPUT_PROGRESS_FLUSH_INTERVAL_MS = 60 * 1000;
 export const ACTIVE_RUN_LOG_RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5 * 1000;
 export const BOUNDED_TRANSIENT_HEARTBEAT_RETRY_DELAYS_MS = [
@@ -5363,6 +5395,12 @@ export interface HeartbeatServiceOptions {
   pluginWorkerManager?: PluginWorkerManager;
   environmentRuntime?: HeartbeatEnvironmentRuntime;
   runtimeEnv?: Record<string, string | undefined>;
+  /**
+   * Factory for the top-level fail-closed report issue. Injectable so tests can
+   * deterministically fault the report create (proving the durable reconcile
+   * sweep recovers a stranded ledger row). Production uses the default below.
+   */
+  createTerminalFailureReportIssue?: CreateTerminalFailureReportIssue;
 }
 
 function isTruthyRuntimeEnvValue(value: string | undefined) {
@@ -9127,6 +9165,7 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
         errorCode:
           | "agent_not_invokable"
           | "budget_blocked"
+          | "timer_only_policy"
           | "issue_not_found"
           | "issue_reassigned"
           | "issue_cancelled"
@@ -9153,6 +9192,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       input.retryReason ?? readNonEmptyString(contextSnapshot.retryReason) ?? run.scheduledRetryReason ?? null;
     const issueId = readNonEmptyString(contextSnapshot.issueId);
     const projectId = readNonEmptyString(contextSnapshot.projectId);
+
+    // Fail-closed timer-only mediation at the promotion boundary: a non-timer
+    // scheduled retry must not be promoted into the queue while the agent is
+    // timer-only. claimQueuedRun re-checks this too, but suppressing here avoids
+    // a promote→queue→cancel churn and keeps the invariant enforced at every
+    // authoritative transition (enqueue, promote, claim).
+    if (run.invocationSource !== "timer" && parseHeartbeatPolicy(agent).timerOnly) {
+      return {
+        allowed: false,
+        reason:
+          "Scheduled retry suppressed because the agent is configured for timer-only execution",
+        errorCode: "timer_only_policy",
+        issueId,
+        details: { invocationSource: run.invocationSource },
+      };
+    }
 
     const budgetBlock = await budgets.getInvocationBlock(run.companyId, run.agentId, {
       issueId,
@@ -10397,10 +10452,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     const runtimeConfig = parseObject(agent.runtimeConfig);
     const heartbeat = parseObject(runtimeConfig.heartbeat);
 
+    const timerOnly = asBoolean(heartbeat.timerOnly, false);
     return {
       enabled: asBoolean(heartbeat.enabled, false),
       intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
-      wakeOnDemand: asBoolean(heartbeat.wakeOnDemand ?? heartbeat.wakeOnAssignment ?? heartbeat.wakeOnOnDemand ?? heartbeat.wakeOnAutomation, true),
+      // timerOnly=true restricts execution to timer-sourced wakes only.
+      // It supersedes wakeOnDemand: when timerOnly is set, wakeOnDemand is
+      // forced false regardless of the stored value.
+      timerOnly,
+      wakeOnDemand: timerOnly ? false : asBoolean(heartbeat.wakeOnDemand ?? heartbeat.wakeOnAssignment ?? heartbeat.wakeOnOnDemand ?? heartbeat.wakeOnAutomation, true),
       maxConcurrentRuns: normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
       skipTimerWhenNoActionableWork: asBoolean(
         heartbeat.skipTimerWhenNoActionableWork ??
@@ -10632,6 +10692,27 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       return null;
     }
 
+    // Fail-closed timer-only mediation. This is the authoritative gate: every
+    // run — a queued assignment, a directly-inserted automation run, a promoted
+    // scheduled retry, or a continuation/recovery run — reaches "running" only
+    // through this atomic queued→running claim. Re-reading the agent row here
+    // (see `getAgent` above) and rejecting any non-timer source before the claim
+    // guarantees timer and non-timer runs never overlap while timerOnly is set,
+    // even when the run was enqueued before the policy transition.
+    if (run.invocationSource !== "timer" && parseHeartbeatPolicy(agent).timerOnly) {
+      await cancelRunInternal(
+        run.id,
+        `Cancelled because the agent is configured for timer-only execution; ` +
+          `source "${run.invocationSource}" may not start.`,
+        { errorCode: "timer_only_policy" },
+      );
+      logger.info(
+        { runId: run.id, agentId: run.agentId, invocationSource: run.invocationSource },
+        "claimQueuedRun: fail-closed timer-only gate cancelled non-timer run",
+      );
+      return null;
+    }
+
     const context = parseObject(run.contextSnapshot);
     const budgetBlock = await budgets.getInvocationBlock(run.companyId, run.agentId, {
       issueId: readNonEmptyString(context.issueId),
@@ -10713,17 +10794,57 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       issueContext: issueId ? await getIssueExecutionContext(run.companyId, issueId) : null,
       routineEnvContext: { routineId: null, env: null, responsibleUserId: null },
     });
-    const claimed = await db
-      .update(heartbeatRuns)
-      .set({
-        status: "running",
-        responsibleUserId,
-        startedAt: run.startedAt ?? claimedAt,
-        updatedAt: claimedAt,
-      })
-      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")))
-      .returning()
-      .then((rows) => rows[0] ?? null);
+    // Authoritative timer-only mediation. Take a transaction-scoped advisory
+    // lock keyed on the agent, then re-read the policy in the SAME transaction as
+    // the queued→running write, so a concurrent `PATCH timerOnly=true` (which
+    // takes the same advisory lock) cannot interleave between the check and the
+    // claim. This is what makes the flip↔claim race impossible: whichever
+    // transaction wins the lock, timer and non-timer runs never overlap. A
+    // dedicated advisory lock — not an agent-row `FOR UPDATE` — so it does not
+    // deadlock against unrelated transactions that touch the agent row. The early
+    // gate above is a fast-path only.
+    const claimOutcome = await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${agentTimerOnlyLockKey(run.agentId)}))`);
+      const [lockedAgent] = await tx
+        .select()
+        .from(agents)
+        .where(eq(agents.id, run.agentId));
+      if (!lockedAgent) return { kind: "agent_gone" as const };
+      if (run.invocationSource !== "timer" && parseHeartbeatPolicy(lockedAgent).timerOnly) {
+        return { kind: "timer_only_blocked" as const };
+      }
+      const claimedRow = await tx
+        .update(heartbeatRuns)
+        .set({
+          status: "running",
+          responsibleUserId,
+          startedAt: run.startedAt ?? claimedAt,
+          updatedAt: claimedAt,
+        })
+        .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued")))
+        .returning()
+        .then((rows) => rows[0] ?? null);
+      return { kind: "claimed" as const, claimed: claimedRow };
+    });
+
+    if (claimOutcome.kind === "agent_gone") {
+      await cancelRunInternal(run.id, "Cancelled because the agent no longer exists");
+      return null;
+    }
+    if (claimOutcome.kind === "timer_only_blocked") {
+      await cancelRunInternal(
+        run.id,
+        `Cancelled because the agent is configured for timer-only execution; ` +
+          `source "${run.invocationSource}" may not start.`,
+        { errorCode: "timer_only_policy" },
+      );
+      logger.info(
+        { runId: run.id, agentId: run.agentId, invocationSource: run.invocationSource },
+        "claimQueuedRun: fail-closed timer-only gate cancelled non-timer run (atomic)",
+      );
+      return null;
+    }
+    const claimed = claimOutcome.claimed;
     if (!claimed) return null;
 
     publishLiveEvent({
@@ -11328,6 +11449,76 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       .then((rows) => rows[0] ?? null);
   }
 
+  /**
+   * Resolve the canonical root run id of a retry lineage by walking the
+   * `retryOfRunId` chain to its origin. All retries of the same original
+   * failure resolve to the same root, so the terminal-failure dedupe key
+   * collapses the whole lineage to one ledger row. A pre-propagated
+   * `contextSnapshot.rootRunId`, if present, is honored directly.
+   */
+  async function resolveCanonicalRootRunId(
+    run: typeof heartbeatRuns.$inferSelect,
+  ): Promise<string> {
+    const ctxRoot = readNonEmptyString(parseObject(run.contextSnapshot).rootRunId);
+    if (ctxRoot) return ctxRoot;
+    let current = run;
+    const seen = new Set<string>([current.id]);
+    while (current.retryOfRunId && !seen.has(current.retryOfRunId)) {
+      seen.add(current.retryOfRunId);
+      const parent = await getRun(current.retryOfRunId);
+      if (!parent) break;
+      current = parent;
+    }
+    return current.id;
+  }
+
+  /**
+   * Create the top-level internal report issue for a terminal control-plane
+   * failure. The report is UNASSIGNED and in `backlog` status so it never
+   * triggers an assignment wakeup, mention, or automation for any agent — it is
+   * a durable fail-closed record, not a work assignment. Deduped a second time
+   * by `idempotencyKey` for defense-in-depth on top of the ledger unique index.
+   */
+  const createTerminalFailureReportIssueDefault: CreateTerminalFailureReportIssue = async (input) => {
+    const scope = input.issueId ? `issue ${input.issueId}` : "a generic (issue-less) run";
+    const report = await issuesSvc.create(input.companyId, {
+      title: `[Fail-closed] Terminal control-plane failure (${input.failureCause}) — agent ${input.agentId}`,
+      description: [
+        `The Paperclip control plane recorded a terminal failure that the worker ` +
+          `could not self-report (\`${input.failureCause}\`).`,
+        ``,
+        `- Scope: ${scope}`,
+        `- Run ID: \`${input.runId}\``,
+        `- Root run ID: \`${input.rootRunId}\``,
+        `- Agent ID: \`${input.agentId}\``,
+        `- Dedupe key: \`${input.dedupeKey}\``,
+        ``,
+        `This is a durable, unassigned internal report. Re-delivery of the same ` +
+          `failure is deduplicated by the terminal-failure ledger and will not ` +
+          `create another report.`,
+      ].join("\n"),
+      status: "backlog",
+      priority: "high",
+      originKind: "control_plane_terminal_failure",
+      originId: input.dedupeKey,
+      idempotencyKey: `terminal-failure-report:${input.companyId}:${input.dedupeKey}`,
+      allowDuplicate: false,
+    });
+    return { issueId: report.id };
+  };
+
+  const createTerminalFailureReportIssue: CreateTerminalFailureReportIssue =
+    options.createTerminalFailureReportIssue ?? createTerminalFailureReportIssueDefault;
+
+  // Durable live recovery for terminal-failure ledger rows whose top-level report
+  // side effect never completed (report create or pointer write failed after the
+  // row committed). Re-delivers them so a single report-create failure cannot
+  // permanently strand a fail-closed failure with a null pointer. Idempotent:
+  // safe to run every maintenance tick. Driven from index.ts's periodic loop.
+  async function reconcileTerminalFailureLedger() {
+    return reconcileOutstandingTerminalFailureReports(db, createTerminalFailureReportIssue);
+  }
+
   async function reapOrphanedRuns(opts?: { staleThresholdMs?: number }) {
     const staleThresholdMs = opts?.staleThresholdMs ?? 0;
     const now = new Date();
@@ -11492,6 +11683,31 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
 
       if (!retriedRun) {
+        // Fail-closed escalation. Only when the process loss is genuinely terminal
+        // — no retry or recovery run was scheduled — do we escalate: the worker
+        // could not self-report it and nothing else will recover it. This fires
+        // for issue-scoped runs AND for generic (issue-less) timer runs, since the
+        // ledger is a dedicated durable table plus a top-level internal report,
+        // reachable with or without an issue. Dedupe is atomic (DB unique key)
+        // keyed by the canonical root run id resolved from the retry lineage, so a
+        // retry chain that ultimately fails collapses to one ledger row and one
+        // top-level report. (A loss that IS being retried is not escalated here;
+        // if that retry later fails terminally, THAT reap escalates it.)
+        const finalizedRunContext = parseObject(finalizedRun.contextSnapshot);
+        const finalizedRunIssueId = readNonEmptyString(finalizedRunContext.issueId) ?? null;
+        const rootRunId = await resolveCanonicalRootRunId(finalizedRun);
+        await recordTerminalFailure(db, {
+          companyId: finalizedRun.companyId,
+          agentId: finalizedRun.agentId,
+          issueId: finalizedRunIssueId,
+          runId: finalizedRun.id,
+          rootRunId,
+          failureCause: "process_lost",
+          createReportIssue: createTerminalFailureReportIssue,
+        }).catch((err) => {
+          logger.warn({ err, runId: finalizedRun!.id }, "terminal-failure-ledger: failed to record process_lost");
+        });
+
         await releaseIssueExecutionAndPromote(finalizedRun);
       }
 
@@ -15321,6 +15537,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       await writeSkippedRequest("heartbeat.disabled");
       return null;
     }
+    if (source !== "timer" && policy.timerOnly) {
+      await writeSkippedHeartbeatRequest("heartbeat.timerOnly.blocked", {
+        reason: `Agent is configured for timer-only execution; source "${source}" is not permitted.`,
+        blockedSource: source,
+      });
+      return null;
+    }
     if (source !== "timer" && !policy.wakeOnDemand) {
       await writeSkippedRequest("heartbeat.wakeOnDemand.disabled");
       return null;
@@ -16897,6 +17120,13 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     prepareHotRestartShutdown,
     reconcileHotRestartAdoption,
     reapOrphanedRuns,
+    reconcileTerminalFailureLedger,
+    // Authoritative queued→running claim and scheduled-retry promotion.
+    // Exposed so tests can exercise the real transition (and its timer-only
+    // fail-closed gate) without spawning an adapter, which happens separately
+    // in executeRun.
+    claimQueuedRun,
+    promoteScheduledRetryRun,
     // Override-aware scheduling-suppression check (honors the worktree
     // run-execution experimental setting). Callers outside the service that
     // gate on suppression should prefer this over the env-only resolver.

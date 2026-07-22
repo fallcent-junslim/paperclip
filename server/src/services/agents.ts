@@ -68,6 +68,63 @@ interface RevisionMetadata {
   rolledBackFromRevisionId?: string | null;
 }
 
+/**
+ * Advisory-lock key that serializes the two writers of the timer-only
+ * mutual-exclusion invariant: the `timerOnly`-enable agent update and the
+ * heartbeat `claimQueuedRun` transition. Both acquire this transaction-scoped
+ * advisory lock FIRST (before any row write), so their check+write pairs cannot
+ * interleave. It is a dedicated lock namespace — no other path takes it — so it
+ * serializes those two paths WITHOUT introducing agent-row lock-ordering
+ * deadlocks against unrelated transactions (e.g. stranded-recovery reconcilers).
+ */
+export function agentTimerOnlyLockKey(agentId: string): string {
+  return `paperclip:agent-timer-only:${agentId}`;
+}
+
+/**
+ * Does this runtimeConfig patch persist `heartbeat.timerOnly=true`? runtimeConfig
+ * is written to the column wholesale, so the flag in the patch is the final state.
+ * Mirrors `parseHeartbeatPolicy`'s boolean coercion so a rollback snapshot storing
+ * a coerced truthy value is caught too.
+ */
+function runtimeConfigEnablesTimerOnly(runtimeConfig: unknown): boolean {
+  if (!isPlainRecord(runtimeConfig)) return false;
+  const heartbeat = runtimeConfig.heartbeat;
+  if (!isPlainRecord(heartbeat)) return false;
+  const value = heartbeat.timerOnly;
+  return value === true || value === "true" || value === 1;
+}
+
+/**
+ * Throws a 409 conflict if the agent has a running non-timer run. Callers MUST
+ * hold {@link agentTimerOnlyLockKey}'s advisory lock in the same transaction so
+ * this check is atomic against the heartbeat claim path.
+ */
+async function assertNoActiveNonTimerRun(db: Db, agentId: string): Promise<void> {
+  const active = await db
+    .select({ id: heartbeatRuns.id, invocationSource: heartbeatRuns.invocationSource })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.status, "running"),
+        ne(heartbeatRuns.invocationSource, "timer"),
+      ),
+    )
+    .limit(1);
+  if (active.length > 0) {
+    throw conflict(
+      "Cannot enable timerOnly while a non-timer run is active. " +
+        "Wait for the active run to complete before applying this policy.",
+      {
+        code: "timer_only_active_non_timer_run",
+        activeRunId: active[0].id,
+        activeRunSource: active[0].invocationSource,
+      },
+    );
+  }
+}
+
 interface UpdateAgentOptions {
   recordRevision?: RevisionMetadata;
   allowBuiltInAgentMetadata?: boolean;
@@ -528,9 +585,22 @@ export function agentService(db: Db) {
 
     const shouldRecordRevision = Boolean(options?.recordRevision) && hasConfigPatchFields(normalizedPatch);
     const beforeConfig = shouldRecordRevision ? buildConfigSnapshot(existing) : null;
+    const willEnableTimerOnly = runtimeConfigEnablesTimerOnly(normalizedPatch.runtimeConfig);
 
     return db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
+      if (willEnableTimerOnly) {
+        // Authoritative timer-only enable invariant, enforced at the deepest
+        // common agent-mutation boundary so EVERY writer that can persist
+        // timerOnly=true (PATCH, config rollback, …) serializes with the
+        // heartbeat claim path through the same per-agent advisory lock. Take the
+        // lock FIRST, then re-check for a running non-timer run and write, so the
+        // check+write pair cannot interleave with `claimQueuedRun`. A dedicated
+        // advisory lock — not a row `FOR UPDATE` — so it does not deadlock
+        // against unrelated transactions that touch the agent row.
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${agentTimerOnlyLockKey(id)}))`);
+        await assertNoActiveNonTimerRun(txDb, id);
+      }
       const updated = await tx
         .update(agents)
         .set({ ...normalizedPatch, updatedAt: new Date() })

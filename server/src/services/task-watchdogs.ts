@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
@@ -905,10 +905,25 @@ export function taskWatchdogService(db: Db, deps: TaskWatchdogServiceDeps = {}) 
           latestAt: sql<Date | null>`MAX(${issueComments.updatedAt})`,
         })
         .from(issueComments)
+        .leftJoin(heartbeatRuns, eq(issueComments.createdByRunId, heartbeatRuns.id))
         .where(and(
           eq(issueComments.companyId, companyId),
           inArray(issueComments.issueId, subtreeIssueIds),
           isNull(issueComments.deletedAt),
+          // Ignore watchdog/system housekeeping comments when computing stopped-subtree
+          // heartbeat no-op transcripts should not re-arm watchdogs.
+          or(
+            isNull(issueComments.authorType),
+            and(
+              ne(issueComments.authorType, "system"),
+              or(
+                isNull(heartbeatRuns.id),
+                ne(heartbeatRuns.livenessState, "empty_response"),
+                ne(heartbeatRuns.status, "succeeded"),
+                ne(heartbeatRuns.invocationSource, "heartbeat"),
+              ),
+            ),
+          ),
         ))
         .groupBy(issueComments.issueId),
       db
